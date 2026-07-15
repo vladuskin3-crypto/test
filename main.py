@@ -269,7 +269,6 @@ def cb_ref(call):
 
 # ================= 9. О СЕРВИСЕ =================
 @bot.callback_query_handler(func=lambda call: call.data == "main_about")
-def
 
 # Запуск бота
 if __name__ == '__main__':
