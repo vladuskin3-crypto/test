@@ -1,279 +1,207 @@
-import telebot
-from telebot import types
-import datetime
+import asyncio
+import logging
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import Command
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 # ================= НАСТРОЙКИ =================
-# ⚠️ ВСТАВЬ СЮДА НОВЫЙ ТОКЕН (старый обязательно отзови в BotFather!)
-TOKEN = '8978072024:AAGoedcdYdpzNUB4e-MB3ObLCpY2oaPtSjs'
+API_TOKEN = '8980419841:AAEHsZTfX91LfU7f6V63bbE11Bw6iCK8mm4'  # <-- Вставь сюда токен от BotFather
+CHANNEL_URL = "https://t.me/WhiHosting'"  # <-- Ссылка на твой ТГК
+SUPPORT_BOT = "t.me/suportWhiteHosting"  # <-- Юзернейм бота поддержки
 
-# ID Админа (куда кидать заявки на верификацию и поддержку). Узнай у @userinfobot
-ADMIN_ID = 7885156097 
+# Включаем логирование, чтобы видеть ошибки в консоли
+logging.basicConfig(level=logging.INFO)
 
-bot = telebot.TeleBot(TOKEN)
+# Инициализация бота и диспетчера
+bot = Bot(token=API_TOKEN)
+dp = Dispatcher()
 
-# Имитация базы данных (в памяти, при перезапуске сбросится. Для прода нужен SQLite)
-# Структура: { user_id: { deals_count, verified, balance, ... } }
-user_data = {}
+# ================= БАЗА ДАННЫХ (В ПАМЯТИ) =================
+# В реальном проекте это была бы SQL база данных. Здесь храним для примера.
+# Формат: { username: status, likes, dislikes, reports }
+database = {
+    "scam_user_1": {"status": "red", "likes": 0, "dislikes": 5, "reports": []},
+    "good_user_1": {"status": "green", "likes": 10, "dislikes": 0, "reports": []}
+}
 
-def get_user_stats(user_id):
-    """Получает или создает статистику пользователя"""
-    if str(user_id) not in user_data:
-        user_data[str(user_id)] = {
-            'deals_count': 0,
-            'successful_deals': 0,
-            'total_volume': 0.0,
-            'verified': False,
-            'ref_invites': 0,
-            'balance': 0.0
-        }
-    return user_data[str(user_id)]
+# Хранилище состояний (кто что сейчас делает)
+user_states = {} 
 
-# ================= ГЛАВНОЕ МЕНЮ =================
-@bot.message_handler(commands=['start'])
-def send_welcome(message):
-    user = message.from_user
-    stats = get_user_stats(user.id)
-    
+# ================= КЛАВИАТУРЫ =================
+
+def get_main_menu():
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🔍 Поиск", callback_data="search_start")
+    builder.button(text="⚠️ Подать жалобу", callback_data="report_start")
+    builder.button(text="👤 Профиль", callback_data="profile_show")
+    builder.button(text="📢 Наш ТГК", url=CHANNEL_URL)
+    builder.button(text="🆘 Поддержка", url=SUPPORT_BOT)
+    builder.adjust(2, 2, 1) # Расположение кнопок
+    return builder.as_markup()
+
+def get_search_result_keyboard(target_username):
+    builder = InlineKeyboardBuilder()
+    builder.button(text="👍 Лайкнуть", callback_data=f"like_{target_username}")
+    builder.button(text="👎 Дизлайкнуть", callback_data=f"dislike_{target_username}")
+    builder.button(text="🔙 Назад", callback_data="main_menu")
+    return builder.as_markup()
+
+# ================= ОБРАБОТЧИКИ (HANDLERS) =================
+
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
     text = (
-        f"👋 Привет, {user.first_name}! Добро пожаловать в сервис сделок.\n\n"
-        "Выбери действие в меню ниже:"
+        "Приветствую тебя! Ты попал в белую скам базу. "
+        "Тут ты сможешь проверить людей: заметен ли он на скам и всякое такое. "
+        "Можешь отправить жалобу на другого человека с доказательствами. "
+        "Удачи тебе, дружище!"
     )
-    
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    
-    # Кнопки главного меню
-    btn_deal = types.InlineKeyboardButton("💼 Создать сделку", callback_data="main_create_deal")
-    btn_funds = types.InlineKeyboardButton("💰 Средства", callback_data="main_funds")
-    btn_my_deals = types.InlineKeyboardButton("📋 Мои сделки", callback_data="main_my_deals")
-    btn_requisites = types.InlineKeyboardButton("🏦 Реквизиты", callback_data="main_requisites")
-    btn_lang = types.InlineKeyboardButton("🌐 Язык", callback_data="main_lang")
-    btn_support = types.InlineKeyboardButton("💬 Поддержка", callback_data="main_support")
-    btn_verify = types.InlineKeyboardButton("✅ Верификация", callback_data="main_verify")
-    btn_ref = types.InlineKeyboardButton("👥 Рефералы", callback_data="main_ref")
-    btn_about = types.InlineKeyboardButton("ℹ️ О сервисе", callback_data="main_about")
+    await message.answer(text, reply_markup=get_main_menu())
 
-    markup.add(btn_deal, btn_funds)
-    markup.add(btn_my_deals, btn_requisites)
-    markup.add(btn_lang, btn_support)
-    markup.add(btn_verify, btn_ref)
-    markup.add(btn_about)
-    
-    bot.send_message(message.chat.id, text, reply_markup=markup)
-
-# ================= 1. СОЗДАТЬ СДЕЛКУ =================
-@bot.callback_query_handler(func=lambda call: call.data == "main_create_deal")
-def cb_create_deal_menu(call):
-    text = "Выберите вашу роль в сделке:"
-    markup = types.InlineKeyboardMarkup()
-    markup.add(
-        types.InlineKeyboardButton("🧑‍💼 Я продавец", callback_data="role_seller"),
-        types.InlineKeyboardButton("🛒 Я покупатель", callback_data="role_buyer")
+@dp.callback_query(F.data == "main_menu")
+async def back_to_main(callback: types.CallbackQuery):
+    await callback.message.edit_text(
+        "Главное меню:",
+        reply_markup=get_main_menu()
     )
-    markup.add(types.InlineKeyboardButton("🔙 Назад", callback_data="back_to_main"))
+
+# --- ЛОГИКА ПОИСКА ---
+@dp.callback_query(F.data == "search_start")
+async def start_search(callback: types.CallbackQuery):
+    await callback.message.edit_text("🔍 Напиши юзернейм человека (без @), которого хочешь проверить:")
+    user_states[callback.from_user.id] = "waiting_for_search"
+
+@dp.message(F.text)
+async def process_search(message: types.Message):
+    user_id = message.from_user.id
+    if user_states.get(user_id) != "waiting_for_search":
+        return # Игнорируем, если не ждали поиска
+
+    target_username = message.text.strip().lower()
     
-    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup)
+    # Убираем @ если пользователь его ввел
+    if target_username.startswith('@'):
+        target_username = target_username[1:]
 
-@bot.callback_query_handler(func=lambda call: call.data in ["role_seller", "role_buyer"])
-def cb_role_selected(call):
-    role = "Продавец" if call.data == "role_seller" else "Покупатель"
-    text = f"✅ Вы выбрали роль: <b>{role}</b>.\n\nЗдесь будет форма создания сделки (выбор товара, сумма, условия).\n(Функционал в разработке)"
-    
-    markup = types.InlineKeyboardMarkup()
-    markup.add(types.InlineKeyboardButton("🔙 Назад", callback_data="back_to_main"))
-    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=markup)
-
-
-# ================= 2. СРЕДСТВА =================
-@bot.callback_query_handler(func=lambda call: call.data == "main_funds")
-def cb_funds_menu(call):
-    stats = get_user_stats(call.from_user.id)
-    text = (
-        f"💰 <b>Средства</b>\n\n"
-        f"Текущий баланс: <b>{stats['balance']} ₽</b>\n\n"
-        "Выберите действие:"
-    )
-    markup = types.InlineKeyboardMarkup()
-    markup.add(
-        types.InlineKeyboardButton("➕ Пополнить", callback_data="funds_topup"),
-        types.InlineKeyboardButton("➖ Вывести", callback_data="funds_withdraw")
-    )
-    markup.add(types.InlineKeyboardButton("🔙 Назад", callback_data="back_to_main"))
-    
-    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=markup)
-
-@bot.callback_query_handler(func=lambda call: call.data in ["funds_topup", "funds_withdraw"])
-def cb_funds_action(call):
-    action = "пополнения" if call.data == "funds_topup" else "вывода"
-    text = f"⚠️ <b>Раздел {action} в разработке</b>.\n\nВ реальном проекте здесь была бы интеграция с платежными шлюзами (YooKassa, CryptoBot и т.д.)."
-    markup = types.InlineKeyboardMarkup()
-    markup.add(types.InlineKeyboardButton("🔙 Назад", callback_data="main_funds"))
-    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=markup)
-
-
-# ================= 3. МОИ СДЕЛКИ =================
-@bot.callback_query_handler(func=lambda call: call.data == "main_my_deals")
-def cb_my_deals(call):
-    stats = get_user_stats(call.from_user.id)
-    
-    if stats['deals_count'] == 0:
-        text = "📭 <b>Мои сделки</b>\n\nУ вас пока нет сделок."
-    else:
-        text = (
-            f"📊 <b>Статистика ваших сделок</b>\n\n"
-            f"Всего сделок: {stats['deals_count']}\n"
-            f"Успешных: {stats['successful_deals']}\n"
-            f"Общий объем: {stats['total_volume']} ₽"
-        )
-    
-    markup = types.InlineKeyboardMarkup()
-    markup.add(types.InlineKeyboardButton("🔙 Назад", callback_data="back_to_main"))
-    
-    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=markup)
-
-
-# ================= 4. РЕКВИЗИТЫ =================
-@bot.callback_query_handler(func=lambda call: call.data == "main_requisites")
-def cb_requisites_menu(call):
-    text = "Выберите тип реквизитов:"
-    markup = types.InlineKeyboardMarkup()
-    markup.add(
-        types.InlineKeyboardButton("💳 Карта", callback_data="req_card"),
-        types.InlineKeyboardButton("⚡ Крипта", callback_data="req_crypto")
-    )
-    markup.add(
-        types.InlineKeyboardButton("⭐ Stars", callback_data="req_stars"),
-        types.InlineKeyboardButton("🔙 Назад", callback_data="back_to_main")
-    )
-    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup)
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith("req_"))
-def cb_req_type(call):
-    req_map = {
-        "req_card": "💳 Реквизиты карты: 5536 9137 ... (пример)",
-        "req_crypto": "⚡ BTC: bc1q... | USDT: T...",
-        "req_stars": "⭐ Telegram Stars: Доступно в настройках профиля."
-    }
-    text = req_map.get(call.data, "Реквизиты не найдены")
-    markup = types.InlineKeyboardMarkup()
-    markup.add(types.InlineKeyboardButton("🔙 Назад", callback_data="main_requisites"))
-    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup)
-
-
-# ================= 5. ЯЗЫК =================
-@bot.callback_query_handler(func=lambda call: call.data == "main_lang")
-def cb_lang_menu(call):
-    text = "Выберите язык:"
-    markup = types.InlineKeyboardMarkup()
-    markup.add(
-        types.InlineKeyboardButton("🇷🇺 Русский", callback_data="lang_ru"),
-        types.InlineKeyboardButton("🇬🇧 English", callback_data="lang_en")
-    )
-    markup.add(
-        types.InlineKeyboardButton("🇨🇳 Китайский", callback_data="lang_cn"),
-        types.InlineKeyboardButton("🔙 Назад", callback_data="back_to_main")
-    )
-    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup)
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith("lang_"))
-def cb_lang_selected(call):
-    lang_names = {"lang_ru": "Русский", "lang_en": "English", "lang_cn": "Китайский"}
-    selected = lang_names.get(call.data, "Неизвестный")
-    text = f"🌐 Язык изменен на: <b>{selected}</b>.\n(В этом примере язык меняется только визуально для сообщения)"
-    markup = types.InlineKeyboardMarkup()
-    markup.add(types.InlineKeyboardButton("🔙 Назад", callback_data="main_lang"))
-    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=markup)
-
-
-# ================= 6. ПОДДЕРЖКА =================
-@bot.callback_query_handler(func=lambda call: call.data == "main_support")
-def cb_support(call):
-    # Ссылка на админа или канал поддержки
-    support_link = f"https://t.me/{ADMIN_ID}" # Или юзернейм поддержки
-    text = (
-        "💬 <b>Поддержка</b>\n\n"
-        "Если у вас возникли вопросы, нажмите кнопку ниже, чтобы связаться с оператором."
-    )
-    markup = types.InlineKeyboardMarkup()
-    markup.add(types.InlineKeyboardButton("Написать оператору", url=support_link))
-    markup.add(types.InlineKeyboardButton("🔙 Назад", callback_data="back_to_main"))
-    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=markup)
-
-
-# ================= 7. ВЕРИФИКАЦИЯ =================
-@bot.callback_query_handler(func=lambda call: call.data == "main_verify")
-def cb_verify_info(call):
-    stats = get_user_stats(call.from_user.id)
-    
-    # Логика проверки условий (30 сделок, оборот 1500)
-    is_eligible = stats['successful_deals'] >= 30 and stats['total_volume'] >= 1500
-    
-    status_text = "✅ Вы соответствуете требованиям для подачи заявки!" if is_eligible else "❌ У вас недостаточно сделок или оборота для верификации."
-    
-    text = (
-        f"🆔 <b>Верификация</b>\n\n"
-        f"{status_text}\n\n"
-        "Требования:\n"
-        "• 30+ успешных сделок\n"
-        "• Оборот от 1,500 ₽\n\n"
-        "Преимущества:\n"
-        "• Автовывод средств\n"
-        "• Кредитная поддержка\n"
-        "• Ускоренное решение споров\n\n"
-        "Подайте заявку, и администрация рассмотрит её."
-    )
-    
-    markup = types.InlineKeyboardMarkup()
-    if is_eligible:
-        markup.add(types.InlineKeyboardButton("🚀 Подать заявку", callback_data="verify_submit"))
-    markup.add(types.InlineKeyboardButton("🔙 Назад", callback_data="back_to_main"))
-    
-    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=markup)
-
-@bot.callback_query_handler(func=lambda call: call.data == "verify_submit")
-def cb_verify_submit(call):
-    # Отправляем уведомление админу
-    try:
-        bot.send_message(
-            ADMIN_ID, 
-            f"⚠️ <b>НОВАЯ ЗАЯВКА НА ВЕРИФИКАЦИЮ!</b>\n"
-            f"Пользователь: @{call.from_user.username} ({call.from_user.id})\n"
-            f"Статус: Ожидает проверки",
-            parse_mode="HTML"
-        )
-    except:
-        pass
+    if target_username in database:
+        data = database[target_username]
+        status_emoji = "🔴" if data['status'] == 'red' else "🟢"
+        status_text = "Скам" if data['status'] == 'red' else "Не скам"
         
-    text = "✅ Ваша заявка отправлена администрации. Ожидайте ответа в ближайшее время."
-    markup = types.InlineKeyboardMarkup()
-    markup.add(types.InlineKeyboardButton("🔙 Назад", callback_data="main_verify"))
-    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup)
+        # Пытаемся получить аватарку (упрощенно, берем первую фото профиля)
+        # Примечание: aiogram не умеет легко скачивать аватарки без доп. запросов к API.
+        # Для демо выведем текст.
+        
+        result_text = (
+            f"👤 **Профиль:** @{target_username}\n"
+            f"💼 **Статус:** {status_emoji} {status_text}\n"
+            f"👍 Лайки: {data['likes']}\n"
+            f"👎 Дизлайки: {data['dislikes']}"
+        )
+        await message.answer(result_text, parse_mode="Markdown", reply_markup=get_search_result_keyboard(target_username))
+    else:
+        await message.answer("❌ Пользователь не найден в базе. Попробуй другого или подай жалобу, чтобы добавить его.")
+    
+    user_states[user_id] = None
 
+@dp.callback_query(F.data.startswith("like_"))
+async def like_user(callback: types.CallbackQuery):
+    username = callback.data.split("_")[1]
+    if username in database:
+        database[username]['likes'] += 1
+        await callback.answer(f"👍 Поставлен лайк пользователю @{username}")
+        # Обновляем сообщение (опционально)
+    else:
+        await callback.answer("Пользователь не найден")
 
-# ================= 8. РЕФЕРАЛЫ =================
-@bot.callback_query_handler(func=lambda call: call.data == "main_ref")
-def cb_ref(call):
-    stats = get_user_stats(call.from_user.id)
-    ref_link = f"t.me/YourBotName?start=ref_{call.from_user.id}" # ЗАМЕНИ YourBotName на имя своего бота
+@dp.callback_query(F.data.startswith("dislike_"))
+async def dislike_user(callback: types.CallbackQuery):
+    username = callback.data.split("_")[1]
+    if username in database:
+        database[username]['dislikes'] += 1
+        if database[username]['dislikes'] >= 5:
+            database[username]['status'] = 'red' # Автоматически помечаем как скам при 5 дизлайках
+        await callback.answer(f"👎 Поставлен дизлайк пользователю @{username}")
+    else:
+        await callback.answer("Пользователь не найден")
+
+# --- ЛОГИКА ЖАЛОБЫ ---
+@dp.callback_query(F.data == "report_start")
+async def start_report(callback: types.CallbackQuery):
+    await callback.message.edit_text(
+        "⚠️ **Подача жалобы**\n\n"
+        "1. Напиши юзернейм нарушителя (без @).\n"
+        "2. В следующем сообщении опиши, в чем обман.\n"
+        "3. Прикрепи фото/скриншоты как доказательства."
+    )
+    user_states[callback.from_user.id] = "waiting_report_user"
+
+@dp.message(F.text)
+async def process_report_step1(message: types.Message):
+    user_id = message.from_user.id
+    state = user_states.get(user_id)
+
+    if state == "waiting_report_user":
+        target = message.text.strip()
+        if target.startswith('@'): target = target[1:]
+        user_states[user_id] = {"step": "waiting_desc", "target": target}
+        await message.answer(f"📝 Пользователь: @{target}. Теперь напиши, в чем суть обмана:")
+    
+    elif isinstance(state, dict) and state.get("step") == "waiting_desc":
+        desc = message.text
+        user_states[user_id]["desc"] = desc
+        await message.answer("📎 Отлично! Теперь прикрепи фото или скриншот с доказательствами:")
+        user_states[user_id]["step"] = "waiting_photo"
+
+@dp.message(F.photo)
+async def process_report_photo(message: types.Message):
+    user_id = message.from_user.id
+    state = user_states.get(user_id)
+
+    if isinstance(state, dict) and state.get("step") == "waiting_photo":
+        photo_id = message.photo[-1].file_id
+        target = state["target"]
+        desc = state["desc"]
+        reporter = message.from_user.username or str(message.from_user.id)
+        
+        # Сохраняем жалобу (в реальном проекте тут INSERT в SQL)
+        if target not in database:
+            database[target] = {"status": "unknown", "likes": 0, "dislikes": 0, "reports": []}
+        
+        database[target]["reports"].append({
+            "reporter": reporter,
+            "description": desc,
+            "photo_id": photo_id
+        })
+        
+        await message.answer("✅ Жалоба успешно отправлена администраторам! Спасибо за помощь в очистке базы.")
+        user_states[user_id] = None
+    else:
+        # Если прислали фото не в процессе жалобы
+        pass 
+
+# --- ПРОФИЛЬ ПОЛЬЗОВАТЕЛЯ ---
+@dp.callback_query(F.data == "profile_show")
+async def show_profile(callback: types.CallbackQuery):
+    user = callback.from_user
+    username = user.username or "Нет юзернейма"
+    
+    # В этой простой версии у всех пользователей статус "зеленый", 
+    # так как мы не храним статусы пользователей, только проверяемых.
+    status_text = "🟢 Не скам (Ваш статус)" 
     
     text = (
-        f"👥 <b>Реферальная программа</b>\n\n"
-        f"Ваша ссылка: <code>{ref_link}</code>\n"
-        f"Приглашено пользователей: {stats['ref_invites']}\n\n"
-        "За активных приглашенных пользователей начисляются бонусы."
+        f"👤 **Твой профиль**\n\n"
+        f"🆔 ID: `{user.id}`\n"
+        f"👤 Юзернейм: @{username}\n"
+        f"💼 Статус: {status_text}"
     )
-    
-    markup = types.InlineKeyboardMarkup()
-    markup.add(types.InlineKeyboardButton("🔙 Назад", callback_data="back_to_main"))
-    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=markup)
+    await callback.message.edit_text(text, parse_mode="Markdown")
 
+# ================= ЗАПУСК =================
+async def main():
+    await dp.start_polling(bot)
 
-# ================= 9. О СЕРВИСЕ =================
-@bot.callback_query_handler(func=lambda call: call.data == "main_about")
-
-# Запуск бота
-if __name__ == '__main__':
-    print("Бот запущен...")
-    try:
-        bot.polling(none_stop=True, interval=0)
-    except Exception as e:
-        print(f"Ошибка: {e}")
+if __name__ == "__main__":
+    asyncio.run(main())
